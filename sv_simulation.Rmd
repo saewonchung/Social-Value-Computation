@@ -1,0 +1,309 @@
+---
+title: "Social value computation model simulation"
+author: "Saewon Chung"
+date: "2026-12-02"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 5.5)
+```
+
+# Social value computation
+
+Following Fransen et al. (2025)'s pipeline on context-dependent value computation on objects, this tests a context-dependent value computation model for social targets with simulated participants.
+
+Reference: Fransen, A., Man, V., Iigaya, K., & O'Doherty, J. P. (2025). The neural computations underlying context dependent attribute-based valuation of complex stimuli. *bioRxiv*. <https://doi.org/10.1101/2025.10.10.681681>
+
+```{r packages}
+library(tidyverse)
+library(lmerTest)
+library(knitr)
+set.seed(2026)
+```
+
+# 1. Task design
+
+-   **Trait dimension**: warmth, competence (stereotype content model; Fiske et al., 2002; Cuddy et al., 2008) with 3 levels per dimension: (high-medium-low)
+
+-   **Task Stimuli**: 18 fictional characters (with differing levels of trait dimensions with both gender names)
+
+-   **Contexts**: emotional support, social fun, practical help, advice and guidance, work coordination
+
+-   **Value Rating**: "How much would you like to be with this person given the context?" (1–7)
+
+-   **Procedure**: each scenario shows all 18 characters; each participant sees 3 of the 5 scenarios for every context
+
+```{r task-setup}
+traits      <- c("W", "C")
+trait_names <- c(W = "Warmth", C = "Competence")
+contexts    <- c("emotional", "fun", "practical", "advice", "work")
+K <- length(traits); J <- length(contexts)
+n_scen <- 5   # number of scenarios per context category
+n_seen <- 3   # number of scenarios each participant will see per context category
+```
+
+# 2. Raw trait attributes
+
+warmth and competence (we assign one of three levels per dimension; all 3 x 3 combinations are used); Levels are coded −1, 0, 1: equally spaced, centered on 0.
+
+```{r targets}
+levels3 <- c(-1, 0, 1)
+targets <- expand_grid(gender = c(0, 1), W = levels3, C = levels3) |>  # gender: 0 = female name, 1 = male name
+  mutate(target = row_number())
+cat("Characters:", nrow(targets), "\n")
+```
+
+# 3. Main model
+
+**Social value integration model**: testing whether the same attribute is transformed into a different value depending on the context before being summed as a overall subjective value (if the weights are different across contexts then it reflects the context dependent nature of social value computation)
+
+value = Σ weight × attribute
+
+-   **Model equation**: value = w₁ × warmth + w₂ × competence
+
+-   **Raw trait attribute**: warmth, competence levels (pre-assigned)
+
+-   **Trait attribute in value space**: calculated by weight × attribute
+
+-   **Integrated value:** sum of the weighted raw attributes + gaussian noise (→ bounded to 1–7)
+
+# 4. Data simulation
+
+**Participants**: 100 simulated responses
+
+**Competing hypotheses:**
+
+-   **Context-dependent hypothesis:** weights differ by context
+-   **Context-independent hypothesis:** weights are the same in every context (weights are the average of the context-dependent weights)
+
+**Settings**
+
+-   `sd_subj` = 0.2: weights vary a little from person to person (individual differences)
+-   `sd_noise` = 1: ratings of the same character fluctuate from trial to trial
+-   `sd_ctx`, `sd_scen` = 0.3: overall rating differences between contexts and between scenarios
+-   `sd_person` = 0.5: rater bias; each person's general tendency to rate high or low
+-   `sd_scen_w` = 0.05: scenario-specific deviations in the weights; scenarios of the same context are assumed to tap the same situation, with only slight unsystematic deviations
+
+```{r generative-model}
+B <- rbind(
+  emotional = c(W = 0.68, C = 0.33),
+  fun       = c(W = 0.62, C = 0.39),
+  practical = c(W = 0.42, C = 0.58),
+  advice    = c(W = 0.48, C = 0.50),
+  work      = c(W = 0.38, C = 0.63))
+kable(B, caption = "Weights in the context-dependent hypothesis")
+
+# Every scenario shows all 18 characters: 5 scenarios x 18 characters x 5 contexts = 450 possible trials
+design <- expand_grid(context = contexts, scenario_no = 1:n_scen, targets) |>
+  mutate(scenario = paste(context, scenario_no))
+
+simulate_ratings <- function(n_subj, sd_subj = 0.2, sd_noise = 1, sd_ctx = 0.3, sd_scen = 0.3,
+                             sd_person = 0.5, sd_scen_w = 0.05) {
+  person  <- tibble(subj = 1:n_subj, bias = rnorm(n_subj, 0, sd_person))
+  ctx     <- tibble(context = contexts, ctx_shift = rnorm(J, 0, sd_ctx))
+  scen    <- distinct(design, scenario) |>
+    mutate(scen_shift = rnorm(n(), 0, sd_scen),
+           scen_W = rnorm(n(), 0, sd_scen_w), scen_C = rnorm(n(), 0, sd_scen_w))
+  weights <- expand_grid(subj = 1:n_subj, context = contexts) |>
+    mutate(w_W = B[context, "W"] + rnorm(n(), 0, sd_subj),
+           w_C = B[context, "C"] + rnorm(n(), 0, sd_subj))
+
+  expand_grid(subj = 1:n_subj, design) |>
+    filter((scenario_no - subj) %% n_scen < n_seen) |>   # participant sees 3 of 5 scenarios
+    left_join(person, "subj") |> left_join(ctx, "context") |>
+    left_join(scen, "scenario") |> left_join(weights, c("subj", "context")) |>
+    mutate(value  = 4 + bias + ctx_shift + scen_shift + (w_W + scen_W) * W + (w_C + scen_C) * C,
+           rating = pmin(pmax(round(value + rnorm(n(), 0, sd_noise)), 1), 7),
+           context = factor(context, contexts)) |>
+    select(subj, context, scenario, target, gender, W, C, rating)
+}
+
+n_subj <- 100
+dat <- simulate_ratings(n_subj)
+cat("Trials per participant:", nrow(dat) / n_subj, "\n")
+```
+
+# 5. Mixed-effects models
+
+Testing if selected trait attributes are significant contributors to social value
+
+One model per attribute and context: `rating ~ trait attribute + (1 \| participant)` (2 x 5 = 10 models) testing whether the chosen attributes are actually used in value judgments.
+
+```{r mixed}
+expand_grid(context = contexts, attribute = traits) |>
+  mutate(fit = map2(context, attribute, \(cx, a) {
+    m <- lmerTest::lmer(reformulate(c(a, "(1 | subj)"), "rating"), 
+                        data = filter(dat, context == cx))
+    coef(summary(m))[a, c("Estimate", "t value", "Pr(>|t|)")]
+  })) |>
+  unnest_wider(fit) |>
+  kable(digits = 3, caption = "Effect of each attribute per context")
+```
+
+# 6. Individual weight estimation
+
+Per-participant, per-context regression; running regression on one participant's data on one context category only, getting the person specific weight for each trait attribute (100 participants × 5 contexts = 500 regressions); each uses the 54 trials (3 scenarios × 18 characters) that participant saw in that context
+
+```{r betas, fig.height = 4.5}
+weights <- dat |>
+  group_by(subj, context) |>
+  reframe(attribute = factor(traits, traits), beta = coef(lm(rating ~ W + C))[traits])
+
+true_w <- as_tibble(B, rownames = "context") |>
+  pivot_longer(all_of(traits), names_to = "attribute", values_to = "beta") |>
+  mutate(context = factor(context, contexts), attribute = factor(attribute, traits))
+
+ggplot(weights, aes(context, beta, fill = context)) +
+  geom_hline(yintercept = 0, colour = "grey70") +
+  geom_boxplot(outlier.size = .5, alpha = .7) +
+  geom_point(data = true_w, shape = 23, size = 2.5, fill = "red") +
+  facet_wrap(~ attribute, labeller = labeller(attribute = trait_names)) +
+  labs(x = NULL, y = "fitted weight",
+       title = "Per-participant, per-context weights (cf. Fransen Fig 2B)") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+# 7. Individual weight differ across contexts?
+
+## Repeated-measures ANOVA
+
+Each participant's data were summarized as weights and these weights are then tested at the group level, treating participants as a random sample (Lorch & Myers, 1990)
+
+| Test                                                                                                | Question                                                                                            |
+|------------------------------------|------------------------------------|
+| Repeated-measures ANOVA on warmth weights (and on competence weights), Greenhouse-Geisser corrected | Does this weight differ across the key contexts (emotional support, social fun, work coordination)? |
+| Paired t-test, warmth weight: emotional \> work (one-sided)                                         | Is warmth weighted more in emotional support than in work coordination?                             |
+| Paired t-test, competence weight: work \> emotional (one-sided)                                     | Is competence weighted more in work coordination than in emotional support?                         |
+
+```{r repeated-ANOVA}
+key_contexts <- c("emotional", "fun", "work")
+key_w <- filter(weights, context %in% key_contexts) |> mutate(context = droplevels(context))
+
+# Repeated-measures ANOVA per attribute
+map_dfr(traits, \(a)
+  afex::aov_ez("subj", "beta", filter(key_w, attribute == a), within = "context")$anova_table |> # applying Greenhouse-Geisser correction
+    as_tibble() |> mutate(attribute = a, .before = 1)) |>
+  kable(digits = 3, caption = "Repeated-measures ANOVA on weights across key contexts")
+
+wide <- pivot_wider(weights, names_from = c(attribute, context), values_from = beta)
+tt_W <- with(wide, t.test(W_emotional, W_work, paired = TRUE, alternative = "greater"))
+tt_C <- with(wide, t.test(C_work, C_emotional, paired = TRUE, alternative = "greater"))
+tt_W; tt_C
+```
+
+```{r key-weight-plot, fig.width = 5, fig.height = 4.5}
+key_mean <- key_w |>
+  group_by(context, attribute) |>
+  summarise(m = mean(beta), ci = 1.96 * sd(beta) / sqrt(n()), .groups = "drop")   # mean ± 95% CI
+
+stars <- \(p) as.character(symnum(p, c(0, .001, .01, .05, 1), c("***", "**", "*", "n.s.")))
+# bracket between emotional (x = 1) and work (x = 3); tick < 0 points down, tick > 0 points up
+bracket <- \(y, tick, label) list(
+  annotate("segment", x = c(1, 1, 3), xend = c(3, 1, 3), y = y, yend = c(y, y + tick, y + tick)),
+  annotate("text", x = 2, y = y - 1.5 * tick, label = label, size = 5))
+top    <- max(key_mean$m + key_mean$ci) + .06
+bottom <- min(key_mean$m - key_mean$ci) - .06
+
+ggplot(key_mean, aes(context, m, colour = attribute, group = attribute)) +
+  geom_line(linewidth = 1) +
+  geom_errorbar(aes(ymin = m - ci, ymax = m + ci), width = .08) +
+  geom_point(size = 3) +
+  bracket(top, -.03, stars(tt_W$p.value)) +      # warmth: emotional > work
+  bracket(bottom, .03, stars(tt_C$p.value)) +    # competence: work > emotional
+  scale_colour_manual(values = c(W = "#1d3f6e", C = "#62b3ea"), labels = trait_names) +
+  scale_x_discrete(labels = c(emotional = "Emotional\nsupport", fun = "Social\nfun", work = "Work")) +
+  scale_y_continuous(breaks = seq(0, 1, .2)) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(x = NULL, y = "Attribute weight", colour = NULL) +
+  theme_classic(base_size = 13) +
+  theme(legend.position = "inside", legend.position.inside = c(1, 1), legend.justification = c(1, 1))
+```
+
+If the context-dependent hypothesis is supported, all p values should be very small. If the context-independent hypothesis is supported, p values should be \> .05 and the boxes flat.
+
+# 8. Leave-one-subject-out
+
+Testing whether this rule is shared across people (between subject prediction)
+
+-   Train a model on everyone except one person and predicted that person's ratings (Spearman ρ); repeated for every person
+
+-   Compare a context-specific model vs one model pooled over all contexts
+
+-   If the context-specific model wins, people share the tendency to use different weights in different contexts
+
+```{r loso}
+f_dep <- rating ~ 0 + context + context:(W + C)   # weights differ by context
+f_ind <- rating ~ 0 + context + W + C             # one set of weights for all contexts
+
+# Train on all data except one fold, predict the held-out fold; repeat for every fold
+cv_predict <- function(d, fold, formula) {
+  pred <- rep(NA_real_, nrow(d))
+  for (f in unique(fold)) {
+    out <- fold == f
+    pred[out] <- predict(lm(formula, data = d[!out, ]), newdata = d[out, ])
+  }
+  pred
+}
+
+loso <- dat |>
+  mutate(pred_dep = cv_predict(dat, subj, f_dep),
+         pred_ind = cv_predict(dat, subj, f_ind)) |>
+  group_by(subj) |>
+  summarise(dep = cor(rating, pred_dep, method = "spearman"),
+            ind = cor(rating, pred_ind, method = "spearman"))
+
+summarise(loso, across(c(dep, ind), mean))
+wilcox.test(loso$dep, loso$ind, paired = TRUE)
+```
+
+# 9. Leave-one-target-out
+
+Testing within subject prediction comparing context-dependent model vs. context-independent model by cross-validation
+
+-   for each participant, leave one character out (all its trials), train on the remaining 17, and see how well the left-out character's ratings are predicted. Repeat for all 18 characters.
+-   a model with more parameters always fits its training data better (it also memorizes noise). Comparing predictions on unseen data is the fair test.
+-   Spearman ρ between predicted and observed ratings is computed per participant, and the two models' ρ values are compared with a paired Wilcoxon signed-rank test.
+
+```{r loto}
+loto <- dat |>
+  group_by(subj) |>
+  mutate(pred_dep = cv_predict(pick(everything()), target, f_dep),
+         pred_ind = cv_predict(pick(everything()), target, f_ind)) |>
+  summarise(dep = cor(rating, pred_dep, method = "spearman"),
+            ind = cor(rating, pred_ind, method = "spearman"))
+
+summarise(loto, across(c(dep, ind), mean))
+wilcox.test(loto$dep, loto$ind, paired = TRUE)
+```
+
+```{r cv-plot, fig.height = 4.5}
+bind_rows(`leave-one-subject-out` = loso, `leave-one-target-out` = loto, .id = "approach") |>
+  pivot_longer(c(dep, ind), names_to = "model", values_to = "rho") |>
+  mutate(model = recode(model, dep = "context-dependent", ind = "context-independent")) |>
+  ggplot(aes(model, rho, fill = model)) +
+  geom_line(aes(group = subj), colour = "grey85") +
+  geom_boxplot(width = .4, outlier.shape = NA, alpha = .7) +
+  facet_wrap(~ approach) +
+  labs(x = NULL, y = "Spearman rho (predicted vs observed ratings)",
+       title = "Out-of-sample prediction") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+# 10. Main model comparison
+
+**Mixed model with scenario as a random effect**
+
+Context-dependent model compared with a context-independent version by a likelihood ratio test. A significant result means the weights differ across contexts
+
+```{r mixed-main}
+m_dep <- lmer(rating ~ 0 + context + context:(W + C) + (1 + W + C || subj) + (1 + W + C || scenario),
+              data = dat, REML = FALSE)
+m_ind <- lmer(rating ~ 0 + context + W + C + (1 + W + C || subj) + (1 + W + C || scenario),
+              data = dat, REML = FALSE)
+anova(m_ind, m_dep)
+```
